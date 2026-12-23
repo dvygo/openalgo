@@ -195,11 +195,10 @@ function compareRows(a: SearchRow, b: SearchRow, q: string): number {
   if (catDiff) return catDiff
   const scoreDiff = matchScore(String(a.symbol), q) - matchScore(String(b.symbol), q)
   if (scoreDiff) return scoreDiff
-  const exDiff = (EXCHANGE_RANK[exA] ?? 9) - (EXCHANGE_RANK[exB] ?? 9)
-  if (exDiff) return exDiff
-  const lenDiff = String(a.symbol).length - String(b.symbol).length
-  if (lenDiff) return lenDiff
-  return String(a.symbol).localeCompare(String(b.symbol))
+  // Level rows keep the order the backend ranked them in, which puts the
+  // nearest expiry first. Sorting them again on the name undid that: as text,
+  // CRUDEOIL17DEC27FUT comes before CRUDEOIL19JAN27FUT (#1754).
+  return (EXCHANGE_RANK[exA] ?? 9) - (EXCHANGE_RANK[exB] ?? 9)
 }
 
 /** Cap on rendered rows after ranking (the most relevant are already on top). */

@@ -75,6 +75,33 @@ describe('SymbolSearchDialog', () => {
     expect(indexPos).toBeLessThan(cashPos)
   })
 
+  it('keeps contracts in the order they were ranked, nearest expiry first (#1754)', async () => {
+    // By name, FEB sorts above JAN; by length, 97500 of any expiry above 100000.
+    const ranked = [
+      'GOLDM05JAN27FUT',
+      'GOLDM05FEB27FUT',
+      'GOLDM29DEC2697500CE',
+      'GOLDM29DEC26100000CE',
+      'GOLDM29JAN2797500CE',
+    ]
+    const rows = ranked.map((symbol) => ({ symbol, exchange: 'MCX' }))
+    render(
+      <SymbolSearchDialog
+        open
+        onOpenChange={() => {}}
+        search={async () => rows}
+        onPick={() => {}}
+      />
+    )
+    await userEvent.type(await focusedBox(), 'GOLDM')
+
+    await waitFor(() => expect(document.querySelectorAll('[data-idx]')).toHaveLength(5))
+    const shown = [...document.querySelectorAll('[data-idx]')].map(
+      (row) => row.firstElementChild?.textContent
+    )
+    expect(shown).toEqual(ranked)
+  })
+
   it('shows an Index chip when the broker supports index exchanges', () => {
     renderDialog()
 

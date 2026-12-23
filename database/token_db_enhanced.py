@@ -9,7 +9,8 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
@@ -89,6 +90,19 @@ def extract_underlying_from_symbol(symbol: str, exchange: str) -> str | None:
     return None
 
 
+# Memoised: thousands of contracts share a few dozen distinct dates, and strptime
+# is cheap but not free.
+@lru_cache(maxsize=4096)
+def _expiry_date(text: str | None) -> date | None:
+    """A contract's expiry column (DD-MMM-YY) as a date, or None."""
+    for fmt in ("%d-%b-%y", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(text or "", fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 @dataclass
 class CacheStats:
     """Statistics for cache performance monitoring"""
@@ -139,6 +153,29 @@ class SymbolData:
     tick_size: float | None = None
     underlying: str | None = None  # Extracted from OpenAlgo symbol format for F&O
     contract_value: float | None = None  # Contract multiplier (e.g. 0.001 for BTCUSD.P)
+
+
+def _listing_order(row: SymbolData, symbol_upper: str) -> tuple:
+    """Order among rows that match a search equally well.
+
+    Shorter symbols first, so "NIFTY" and "NIFTY50" sort ahead of a longer
+    name that merely happens to start with the same letters. Contracts on one
+    underlying go nearest expiry first, then by strike. Their text cannot do
+    that: the day comes before the month, so 02FEB27 sorts above 29DEC26, and
+    since a search keeps only the first rows, BANKNIFTY came back without a
+    single option of the current expiry (#1754).
+
+    Options come last. They outnumber everything else and most expire before
+    the futures do, so by expiry alone they would crowd the futures out.
+    """
+    expiry = _expiry_date(row.expiry) if row.underlying else None
+    if expiry is None:
+        return (False, len(symbol_upper), symbol_upper)
+    is_option = symbol_upper.endswith(("CE", "PE"))
+    # An option's length says how many digits its strike has, not how close
+    # its name is to the query.
+    length = len(row.underlying if is_option else symbol_upper)
+    return (is_option, length, row.underlying, expiry, row.strike or 0.0, symbol_upper)
 
 
 @dataclass(frozen=True)
@@ -244,25 +281,6 @@ def _build_snapshot(symbols, broker: str) -> _SymbolSnapshot:
     # Computed once per cache load — cache invalidates at the daily session
     # reset (3 AM IST default), so a fresh `today` is picked up each day.
     ist_today = datetime.now(pytz.timezone("Asia/Kolkata")).date()
-    # Tiny memo for repeated expiry strings (~thousands of FUT rows share
-    # a few dozen distinct dates); strptime is cheap but not free.
-    _expiry_date_cache: dict[str, "datetime.date | None"] = {}
-
-    def _exp_to_date(exp_str):
-        if not exp_str:
-            return None
-        cached = _expiry_date_cache.get(exp_str)
-        if cached is not None or exp_str in _expiry_date_cache:
-            return cached
-        parsed = None
-        for fmt in ("%d-%b-%y", "%d-%b-%Y"):
-            try:
-                parsed = datetime.strptime(exp_str, fmt).date()
-                break
-            except ValueError:
-                continue
-        _expiry_date_cache[exp_str] = parsed
-        return parsed
 
     # Build in-memory structures
     for sym in symbols:
@@ -316,7 +334,7 @@ def _build_snapshot(symbols, broker: str) -> _SymbolSnapshot:
                 underlyings_by_exchange[sym.exchange].add(underlying)
                 tradable_underlyings_by_exchange[sym.exchange].add(underlying)
             elif sym_upper.endswith("FUT"):
-                exp_date = _exp_to_date(sym.expiry)
+                exp_date = _expiry_date(sym.expiry)
                 if exp_date and exp_date >= ist_today:
                     tradable_underlyings_by_exchange[sym.exchange].add(underlying)
 
@@ -645,13 +663,10 @@ class BrokerSymbolCache:
             # every row.
             symbols_to_search = snap.by_token_exchange.values()
 
-        # (score, length, symbol, tie-break sequence, row) — 0 = exact symbol
+        # (score, listing order, tie-break sequence, row) — 0 = exact symbol
         # match, 1 = symbol starts with the query, 2 = query is a substring of
-        # the symbol, 3 = matched only via brsymbol/name/token/strike. Shorter
-        # symbols before longer ones at the same score, so "NIFTY" and
-        # "NIFTY50" sort ahead of a 20-character option contract that merely
-        # happens to start with the same letters.
-        scored: list[tuple[int, int, str, int, SymbolData]] = []
+        # the symbol, 3 = matched only via brsymbol/name/token/strike.
+        scored: list[tuple[int, tuple, int, SymbolData]] = []
         seq = 0
         for symbol_data in symbols_to_search:
             symbol_upper = symbol_data.symbol.upper()
@@ -692,10 +707,10 @@ class BrokerSymbolCache:
                 score = 3
 
             seq += 1
-            scored.append((score, len(symbol_upper), symbol_upper, seq, symbol_data))
+            scored.append((score, _listing_order(symbol_data, symbol_upper), seq, symbol_data))
 
-        top = heapq.nsmallest(limit, scored, key=lambda row: row[:4])
-        return [row[4] for row in top]
+        top = heapq.nsmallest(limit, scored, key=lambda row: row[:3])
+        return [row[3] for row in top]
 
     def fno_search_symbols(
         self,
